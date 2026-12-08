@@ -24,6 +24,11 @@ import {
   addCanvasKeyProjection, drawCanvasKeyProjections, showKeyProjection, type CanvasKeyProjection,
 } from './keyProjection';
 import { tauri, type PetPreferences, type PetSettings } from './desktopApi';
+import { loadRemoteConfig, RemoteSession, type RemoteAction } from './remote';
+import {
+  applyRemoteAction, createRemotePetState, drawRemotePet, remotePetBusy, resetRemotePet,
+  snapshotRemotePet, updateRemotePet,
+} from './remotePet';
 
 const contactProgress = 0.75;
 const minTapProgress = 0.94;
@@ -279,6 +284,218 @@ async function startBearScene(
   let characterSwitch: { to: Character; startedAt: number } | null = null;
   let gazeKey: KeyPlacement | undefined;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const remote = new RemoteSession(loadRemoteConfig());
+  let remoteState = createRemotePetState('一二', false, reducedMotion.matches);
+  let applyingRemote = false;
+  let remoteWindowActive = false;
+
+  function sendRemote(action: RemoteAction): void {
+    if (!applyingRemote) remote.send(action);
+  }
+
+  // 未进入任何房间时保持原项目的单机行为；一旦联机，捏脸/摸头就交给对方桌宠窗口处理。
+  function isStandalone(): boolean {
+    return remote.currentStatus === 'idle';
+  }
+
+  function drivenHeadRubGesture(): HeadRubGesture | null {
+    return isStandalone() ? headRubGesture : peerHeadRubGesture;
+  }
+
+  function drivenCheekPinchGesture(): HeadRubGesture | null {
+    return isStandalone() ? cheekPinchGesture : peerCheekPinchGesture;
+  }
+
+  function clearPeerGestures(): void {
+    peerHeadRubGesture = null;
+    peerCheekPinchGesture = null;
+  }
+
+  type RemoteWindowMessage =
+    | { t: 'welcome'; role: Character }
+    | { t: 'action'; action: RemoteAction }
+    | { t: 'presence'; event: 'join' | 'leave'; role?: Character }
+    | { t: 'reset' };
+
+  async function setRemoteWindow(visible: boolean): Promise<void> {
+    if (!tauri) return;
+    try {
+      await tauri.core.invoke('sync_remote_pet_state', { state: snapshotRemotePet(remoteState) });
+      await tauri.core.invoke('set_remote_pet_visible', { visible });
+      remoteWindowActive = visible;
+    } catch (error) {
+      console.error('切换对方桌宠窗口失败', error);
+      remoteWindowActive = false;
+    }
+  }
+
+  function sendRemoteWindow(message: RemoteWindowMessage): void {
+    if (!remoteWindowActive || !tauri) return;
+    void tauri.core.invoke('emit_remote_pet_event', { event: message }).catch((error: unknown) => {
+      console.error('转发对方桌宠动作失败', error);
+    });
+  }
+
+  function publishRemoteStatus(error?: string): void {
+    try {
+      localStorage.setItem('yierbubu.remote.result', JSON.stringify({
+        room: remote.config.room,
+        role: remote.currentRole,
+        status: remote.statusDetail,
+        error,
+      }));
+    } catch {
+      // 设置窗可能处于隐私模式，忽略写入失败。
+    }
+  }
+
+  remote.onAction = (action) => {
+    applyingRemote = true;
+    try {
+      if (action.t === 'gesture') {
+        // 捏脸/摸头是对方施加给本机桌宠的互动动作，不再画到镜像桌宠窗口。
+        const gesture: HeadRubGesture = {
+          pointerId: -1,
+          start: { x: 0, y: 0 },
+          offset: { x: action.x, y: action.y },
+        };
+        if (action.kind === 'headRub') {
+          peerHeadRubGesture = action.active ? gesture : null;
+        } else {
+          peerCheekPinchGesture = action.active ? gesture : null;
+        }
+        updateSceneLabel();
+      } else {
+        applyRemoteAction(remoteState, action);
+        updateRemotePet(remoteState, performance.now());
+        sendRemoteWindow({ t: 'action', action });
+      }
+      scheduleMotion();
+    } finally {
+      applyingRemote = false;
+    }
+  };
+
+  remote.onWelcome = () => {
+    const role = remote.currentPeerRole ?? '一二';
+    remoteState = createRemotePetState(role, workstation.devicesFacePet, reducedMotion.matches);
+    remoteState.connected = true;
+    void setRemoteWindow(true).then(() => sendRemoteWindow({ t: 'welcome', role }));
+    publishRemoteStatus();
+    scheduleMotion();
+  };
+
+  remote.onPresence = (event, role) => {
+    if (event === 'join') {
+      remoteState.connected = true;
+      void setRemoteWindow(true).then(() => {
+        if (role) sendRemoteWindow({ t: 'welcome', role });
+      });
+    } else {
+      resetRemotePet(remoteState);
+      remoteState.connected = false;
+      clearPeerGestures();
+      sendRemoteWindow({ t: 'presence', event, role });
+      void setRemoteWindow(false);
+    }
+    publishRemoteStatus();
+    scheduleMotion();
+  };
+
+  remote.onStatus = (status) => {
+    publishRemoteStatus();
+    if (status === 'idle' && remoteState.connected) {
+      remoteState.connected = false;
+      clearPeerGestures();
+      void setRemoteWindow(false);
+      scheduleMotion();
+    }
+  };
+
+  type RemoteIntent = {
+    action: 'create' | 'join' | 'connect' | 'leave';
+    mode?: 'create' | 'join';
+    room?: string;
+    nonce?: string;
+  };
+
+  function currentIntentNonce(): string {
+    try {
+      const raw = localStorage.getItem('yierbubu.remote.intent');
+      return raw ? (JSON.parse(raw) as RemoteIntent).nonce ?? '' : '';
+    } catch {
+      return '';
+    }
+  }
+
+  // 跳过启动前残留的指令，避免重复执行上一次的创建/加入。
+  let lastIntentNonce = currentIntentNonce();
+
+  function handleRemoteIntent(intent: RemoteIntent): void {
+    const config = loadRemoteConfig();
+    remote.config.serverUrl = config.serverUrl;
+    remote.config.room = config.room;
+    remote.config.peerId = config.peerId;
+    const mode = intent.mode ?? intent.action;
+    if (mode === 'create' && selectedCharacter !== '布布') {
+      publishRemoteStatus('当前角色是一二，只能加入房间');
+      return;
+    }
+    if (mode === 'join' && selectedCharacter !== '一二') {
+      publishRemoteStatus('当前角色是布布，只能创建房间');
+      return;
+    }
+    if (intent.action === 'create') {
+      void remote.createRoom().then((room) => {
+        remote.connect(room);
+        publishRemoteStatus();
+      }).catch((error: unknown) => {
+        publishRemoteStatus(error instanceof Error ? error.message : '创建房间失败');
+      });
+      return;
+    }
+    if (intent.action === 'leave') {
+      remote.disconnect();
+      publishRemoteStatus();
+      return;
+    }
+    remote.connect(intent.room || config.room);
+  }
+
+  function checkRemoteIntent(): void {
+    let raw: string | null;
+    try {
+      raw = localStorage.getItem('yierbubu.remote.intent');
+    } catch {
+      return;
+    }
+    if (!raw) return;
+    let intent: RemoteIntent;
+    try {
+      intent = JSON.parse(raw) as RemoteIntent;
+    } catch {
+      return;
+    }
+    const nonce = intent.nonce ?? '';
+    if (!nonce || nonce === lastIntentNonce) return;
+    lastIntentNonce = nonce;
+    handleRemoteIntent(intent);
+  }
+
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'yierbubu.remote') {
+      const config = loadRemoteConfig();
+      remote.config.serverUrl = config.serverUrl;
+      remote.config.room = config.room;
+      remote.config.peerId = config.peerId;
+    }
+    if (event.key === 'yierbubu.remote.intent') checkRemoteIntent();
+  });
+
+  // 跨 WebView 的 storage 事件在部分平台上不可靠，用轮询兜底指令传递。
+  window.setInterval(checkRemoteIntent, 350);
+
+  if (remote.config.room.length === 6) remote.connect();
   let entranceStartedAt: number | null = reducedMotion.matches || document.hidden ? null : performance.now();
   let exitStartedAt: number | null = null;
   const inputs = new Map<string, KeyMotion>();
@@ -290,6 +507,10 @@ async function startBearScene(
   let headHitArea: HeadHitArea | null = null;
   let headRubGesture: HeadRubGesture | null = null;
   let cheekPinchGesture: HeadRubGesture | null = null;
+  // 捏脸/摸头是施加给对方的互动动作：本机桌宠的这两个动画只由对方发来的手势驱动。
+  // 本机手势仅负责采集位移并发送，不直接驱动本机桌宠，避免"自己捏自己"。
+  let peerHeadRubGesture: HeadRubGesture | null = null;
+  let peerCheekPinchGesture: HeadRubGesture | null = null;
   let pendingKeyTap: PendingKeyTap | null = null;
   let pointer: MousePosition | null = null;
   let nativeMouse = false;
@@ -387,6 +608,7 @@ async function startBearScene(
 
   function startIdle(kind: IdleKind, now: number): void {
     activeIdle = { kind, startedAt: now };
+    sendRemote({ t: 'idle', kind });
     pendingSleep = false;
     clearKeyProjections();
     updateSceneLabel();
@@ -395,6 +617,7 @@ async function startBearScene(
 
   function beginIdleExit(now: number, queueSleep = false): void {
     if (!activeIdle) return;
+    sendRemote({ t: 'idleEnd', kind: activeIdle.kind });
     const elapsedMs = now - activeIdle.startedAt;
     if (isShortIdle(activeIdle.kind)) lastShortIdleEndedAt = now;
     if (reducedMotion.matches) {
@@ -479,7 +702,11 @@ async function startBearScene(
   }
 
   function render(): void {
-    drawFrame();
+    drawLocalScene();
+    if (remoteState.connected && !remoteWindowActive) {
+      updateRemotePet(remoteState, performance.now());
+      drawRemotePet(ctx, remoteState, performance.now());
+    }
     if (frameBuffer) {
       if (canvasProjections.length) {
         ctx.save();
@@ -487,7 +714,6 @@ async function startBearScene(
         drawCanvasKeyProjections(ctx, canvasProjections, performance.now(), reducedMotion.matches);
         ctx.restore();
       }
-      // Replace the entire visible bitmap, including transparent pixels.
       displayContext.drawImage(frameBuffer, 0, 0);
       queueNativeFrame();
     }
@@ -531,7 +757,7 @@ async function startBearScene(
     }
   }
 
-  function drawFrame(): void {
+  function drawLocalScene(): void {
     const now = performance.now();
     if (frameBuffer) ctx.reset?.();
     ctx.setTransform(canvas.width / scene.width, 0, 0, canvas.height / scene.height, 0, 0);
@@ -627,7 +853,7 @@ async function startBearScene(
     const label = exitStartedAt !== null ? `${character}正在蹬桌下班`
       : entranceStartedAt !== null ? `${character}正在从键盘后粗现`
       : characterSwitch ? `${character}正在交接给${characterSwitch.to}`
-      : cheekPinchGesture ? `${character}正在被捏脸`
+      : drivenCheekPinchGesture() ? `${character}正在被捏脸`
       : activeIdle === null ? `${character}坐在键盘和鼠标前` : `${character}${idleDescriptions[activeIdle.kind]}`;
     canvas.setAttribute('aria-label', label);
   }
@@ -645,6 +871,9 @@ async function startBearScene(
 
     const animateSwitch = !reducedMotion.matches && switchSpritesReady();
     if (!animateSwitch) {
+      if (character !== selectedCharacter) {
+        sendRemote({ t: 'character', from: character, to: selectedCharacter });
+      }
       characterSwitch = null;
       idleExit = null;
       character = selectedCharacter;
@@ -663,6 +892,7 @@ async function startBearScene(
     if (!characterSwitch && selectedCharacter !== character && !currentDeskIdleAt(now)
       && !isFishingVisible(fishingMotionAt(now))) {
       characterSwitch = { to: selectedCharacter, startedAt: now };
+      sendRemote({ t: 'character', from: character, to: selectedCharacter });
       updateSceneLabel();
       status.textContent = `正在切换到${selectedCharacter}`;
     }
@@ -791,24 +1021,26 @@ async function startBearScene(
     }
     const leftMoving = updateHand(left, leftTarget, seconds);
     const rightMoving = updateHand(right, keyTarget(rightTarget, devicesFacePet), seconds);
-    const rubX = headRubGesture?.offset.x ?? 0;
-    const rubY = headRubGesture?.offset.y ?? 0;
-    const rubAmount = headRubGesture ? 1 : 0;
-    const rubBlend = immediate ? 1 : 1 - Math.exp(-(headRubGesture ? 24 : 16) * seconds);
+    const rubGesture = drivenHeadRubGesture();
+    const rubX = rubGesture?.offset.x ?? 0;
+    const rubY = rubGesture?.offset.y ?? 0;
+    const rubAmount = rubGesture ? 1 : 0;
+    const rubBlend = immediate ? 1 : 1 - Math.exp(-(rubGesture ? 24 : 16) * seconds);
     headRub.x = approach(headRub.x, rubX, rubBlend, 0.1);
     headRub.y = approach(headRub.y, rubY, rubBlend, 0.1);
     headRub.amount = approach(headRub.amount, rubAmount, rubBlend, 0.006);
     const headMoving = headRub.x !== rubX || headRub.y !== rubY || headRub.amount !== rubAmount;
-    const pinchX = cheekPinchGesture?.offset.x ?? 0;
-    const pinchY = cheekPinchGesture?.offset.y ?? 0;
-    const pinchAmount = cheekPinchGesture ? 1 : 0;
-    if (cheekPinchGesture) cheekPinch.returning = false;
-    const pinchDragBlend = immediate ? 1 : 1 - Math.exp(-(cheekPinchGesture ? 24 : 20) * seconds);
+    const pinchGesture = drivenCheekPinchGesture();
+    const pinchX = pinchGesture?.offset.x ?? 0;
+    const pinchY = pinchGesture?.offset.y ?? 0;
+    const pinchAmount = pinchGesture ? 1 : 0;
+    if (pinchGesture) cheekPinch.returning = false;
+    const pinchDragBlend = immediate ? 1 : 1 - Math.exp(-(pinchGesture ? 24 : 20) * seconds);
     cheekPinch.x = approach(cheekPinch.x, pinchX, pinchDragBlend, 0.1);
     cheekPinch.y = approach(cheekPinch.y, pinchY, pinchDragBlend, 0.1);
     // 松手时先让脸颊顺着回弹落回第 0 帧，再平滑收回待机姿态。
-    const settledToRest = cheekPinchGesture !== null || Math.hypot(cheekPinch.x, cheekPinch.y) < 10;
-    const pinchAmountBlend = immediate ? 1 : 1 - Math.exp(-(cheekPinchGesture ? 14 : 13) * seconds);
+    const settledToRest = pinchGesture !== null || Math.hypot(cheekPinch.x, cheekPinch.y) < 10;
+    const pinchAmountBlend = immediate ? 1 : 1 - Math.exp(-(pinchGesture ? 14 : 13) * seconds);
     if (settledToRest) cheekPinch.amount = approach(cheekPinch.amount, pinchAmount, pinchAmountBlend, 0.005);
     if (cheekPinch.amount === 0) cheekPinch.returning = false;
     const pinchMoving = cheekPinch.x !== pinchX || cheekPinch.y !== pinchY || cheekPinch.amount !== pinchAmount;
@@ -842,7 +1074,7 @@ async function startBearScene(
     const handsMoving = updateScene(seconds);
     const idleEntering = !document.hidden && activeIdle !== null
       && time - activeIdle.startedAt < idleEnterDuration(activeIdle.kind);
-    if (canvasProjections.length || keysMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null || (exitStartedAt !== null && performance.now() - exitStartedAt < exitMs)) {
+    if (canvasProjections.length || keysMoving || handsMoving || sweat || idleExit || idleEntering || pendingSleep || characterSwitch || entranceStartedAt !== null || (exitStartedAt !== null && performance.now() - exitStartedAt < exitMs) || (!remoteWindowActive && remoteState.connected && remotePetBusy(remoteState, performance.now()))) {
       frameId = requestAnimationFrame(animate);
     }
     else {
@@ -937,7 +1169,10 @@ async function startBearScene(
     const key = keyForCode(event.code);
     if (!key) return;
     if (!preserveBrowserShortcut(event)) event.preventDefault();
-    if (!event.repeat) hold(`key:${event.code}`, key, true);
+    if (!event.repeat) {
+      hold(`key:${event.code}`, key, true);
+      sendRemote({ t: 'key', code: event.code, down: true });
+    }
   });
 
   window.addEventListener('keyup', (event) => {
@@ -947,6 +1182,7 @@ async function startBearScene(
     if (!inputs.has(source)) return;
     if (!preserveBrowserShortcut(event)) event.preventDefault();
     release(source);
+    sendRemote({ t: 'key', code: event.code, down: false });
   });
 
   function resetPointer(): void {
@@ -986,6 +1222,8 @@ async function startBearScene(
       const dy = point.y - cheekPinchGesture.start.y;
       const scale = Math.max(1, Math.hypot(dx, dy) / headRubRadius);
       cheekPinchGesture.offset = { x: dx / scale, y: dy / scale };
+      sendRemote({ t: 'gesture', kind: 'cheekPinch', active: true,
+        x: cheekPinchGesture.offset.x, y: cheekPinchGesture.offset.y });
       scheduleMotion();
       return;
     }
@@ -1001,6 +1239,8 @@ async function startBearScene(
       // 保留鼠标移动方向，限制拖出头部后颈部的摆幅。
       const scale = Math.max(1, Math.hypot(dx, dy) / headRubRadius);
       headRubGesture.offset = { x: dx / scale, y: dy / scale };
+      sendRemote({ t: 'gesture', kind: 'headRub', active: true,
+        x: headRubGesture.offset.x, y: headRubGesture.offset.y });
       scheduleMotion();
       return;
     }
@@ -1060,6 +1300,7 @@ async function startBearScene(
   function stopHeadRub(): boolean {
     if (!headRubGesture) return false;
     const { pointerId } = headRubGesture;
+    sendRemote({ t: 'gesture', kind: 'headRub', active: false, x: 0, y: 0 });
     headRubGesture = null;
     if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
     canvas.classList.remove('head-rubbing');
@@ -1071,10 +1312,11 @@ async function startBearScene(
     const hadGesture = cheekPinchGesture !== null;
     if (cheekPinchGesture) {
       const { pointerId } = cheekPinchGesture;
+      sendRemote({ t: 'gesture', kind: 'cheekPinch', active: false, x: 0, y: 0 });
       cheekPinchGesture = null;
       if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
       canvas.classList.remove('head-rubbing');
-      if (status.textContent === `正在捏${character}的脸`) status.textContent = '';
+      if (status.textContent === `正在捏${character}的脸` || status.textContent === '正在捏对方的脸') status.textContent = '';
     }
     if (immediate) {
       const wasActive = cheekPinch.amount > 0;
@@ -1105,6 +1347,7 @@ async function startBearScene(
       const source = `pointer:${pointerId}`;
       hold(source, key);
       release(source);
+      sendRemote({ t: 'keyTap', code: key.code });
     }
   }
 
@@ -1120,6 +1363,11 @@ async function startBearScene(
     const key = fishingFrameVisible || characterSwitch || entranceStartedAt !== null
       ? undefined : keyAtPoint(point.x, point.y, workstation.devicesFacePet);
     if (!key) {
+      // 联机时本机桌宠不接受捏脸/摸头，互动入口在独立的对方桌宠窗口上。
+      if (!isStandalone()) {
+        if (petWindow && event.isPrimary) void petWindow.startDragging();
+        return;
+      }
       if (event.isPrimary && event.pointerType === 'mouse' && !activeIdle && !idleExit && isOnCheek(point)) {
         canvas.setPointerCapture(event.pointerId);
         cheekPinchGesture = { pointerId: event.pointerId, start: point, offset: { x: 0, y: 0 } };
@@ -1128,6 +1376,7 @@ async function startBearScene(
         canvas.classList.remove('head-rub-hover');
         canvas.classList.add('head-rubbing');
         status.textContent = `正在捏${character}的脸`;
+        sendRemote({ t: 'gesture', kind: 'cheekPinch', active: true, x: 0, y: 0 });
         updateSceneLabel();
         scheduleMotion();
       } else if (event.isPrimary && event.pointerType === 'mouse' && isOnHead(point)) {
@@ -1137,6 +1386,7 @@ async function startBearScene(
         canvas.classList.remove('head-rub-hover');
         canvas.classList.add('head-rubbing');
         status.textContent = `正在揉${character}的头`;
+        sendRemote({ t: 'gesture', kind: 'headRub', active: true, x: 0, y: 0 });
         scheduleMotion();
       } else if (petWindow && event.isPrimary) void petWindow.startDragging();
       return;
@@ -1204,6 +1454,7 @@ async function startBearScene(
     });
     void petWindow.listen<PetPreferences>('pet-preferences', ({ payload }) => {
       setSceneOpacity(payload.opacity);
+      remoteState.devicesFacePet = payload.devicesFacePet;
       if (workstation.devicesFacePet !== payload.devicesFacePet) {
         workstation.devicesFacePet = payload.devicesFacePet;
         finishKeyTap(false);
@@ -1214,18 +1465,30 @@ async function startBearScene(
         scheduleMotion();
       }
       setProjectionEnabled(payload.keyProjection);
+      // 角色决定建房/加入权限，切换角色时结束旧会话，避免角色与房间身份不一致。
+      if (payload.character !== selectedCharacter && remote.currentRole !== null) {
+        remote.disconnect();
+        publishRemoteStatus();
+      }
       selectCharacter(payload.character);
     });
     void petWindow.listen<PetAction>('pet-input', ({ payload }) => {
-      if (payload.kind === 'reset') nativeMouse = false;
+      if (payload.kind === 'reset') {
+        nativeMouse = false;
+        sendRemote({ t: 'reset' });
+      }
       if (!inputEnabled || document.hidden || exitStartedAt !== null) return;
       if (payload.kind !== 'reset') recordActivity();
       if (payload.kind === 'mouse') {
+        sendRemote({ t: 'mouse', dx: payload.dx, dy: payload.dy });
         nativeMouse = true;
         moveMouse(payload.dx, payload.dy);
       } else if (payload.kind === 'reset') {
         resetInput();
+      } else if (payload.kind === 'activity') {
+        sendRemote({ t: 'activity' });
       } else if (payload.kind === 'key' || payload.kind === 'backgroundKey') {
+        sendRemote({ t: 'key', code: payload.code, down: payload.down });
         const source = `background:${payload.code}`;
         if (!payload.down) {
           // 松开前可能已经把焦点切回桌宠。
@@ -1236,6 +1499,13 @@ async function startBearScene(
         }
       }
     });
+    void petWindow.listen<Extract<RemoteAction, { t: 'gesture' }>>('pet-remote-gesture', ({ payload }) => {
+      // 手势发生在对方桌宠窗口：转发给对面，只更新主窗里的小窗预览，不驱动本机桌宠。
+      sendRemote(payload);
+      applyRemoteAction(remoteState, payload);
+      updateRemotePet(remoteState, performance.now());
+      scheduleMotion();
+    });
     void petWindow.listen('pet-exit', () => {
       if (exitStartedAt !== null) return;
       endEntrance();
@@ -1243,6 +1513,9 @@ async function startBearScene(
       stopCheekPinch(true);
       resetInput();
       clearKeyProjections();
+      clearPeerGestures();
+      sendRemote({ t: 'exit' });
+      projectionLayer.replaceChildren();
       exitStartedAt = performance.now();
       updateSceneLabel();
       scheduleMotion();
@@ -1260,6 +1533,8 @@ async function startBearScene(
   });
   reducedMotion.addEventListener('change', () => {
     clearKeyProjections();
+    remoteState.reducedMotion = reducedMotion.matches;
+    projectionLayer.replaceChildren();
     finishMotion();
     if (activeIdle !== null || pendingSleep) updateIdleScene();
   });

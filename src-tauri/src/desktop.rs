@@ -1,12 +1,18 @@
-use std::{fs, io, path::PathBuf, sync::Mutex, time::Duration};
-
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    OnceLock,
+use std::{
+    fs, io,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
 };
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::{
     async_runtime::{self, JoinHandle},
     App, AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, State, WebviewWindow,
@@ -83,6 +89,7 @@ struct Position {
 struct SavedSettings {
     preferences: Preferences,
     position: Option<Position>,
+    remote_position: Option<Position>,
     #[cfg(target_os = "macos")]
     macos_input_paused: bool,
     #[cfg(target_os = "macos")]
@@ -138,6 +145,8 @@ pub struct Desktop {
     file: Mutex<SettingsFile>,
     base_size: LogicalSize<f64>,
     settings_window: Mutex<()>,
+    remote_connected: AtomicBool,
+    remote_snapshot: Mutex<Value>,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     visible: AtomicBool,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -265,11 +274,19 @@ pub fn set_pet_preference(
                 return Ok(());
             }
             resize_window(&window, desktop.size(scale)).map_err(|error| error.to_string())?;
+            if let Some(remote) = app.get_webview_window("pet-remote") {
+                resize_window(&remote, desktop.size(scale)).map_err(|error| error.to_string())?;
+            }
         }
         PreferenceChange::AlwaysOnTop(value) => {
             window
                 .set_always_on_top(value)
                 .map_err(|error| error.to_string())?;
+            if let Some(remote) = app.get_webview_window("pet-remote") {
+                remote
+                    .set_always_on_top(value)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         PreferenceChange::Autostart(enabled) => {
             let manager = app.autolaunch();
@@ -310,7 +327,10 @@ pub fn set_pet_preference(
         PreferenceChange::OverFullscreen(value) => file.saved.macos_over_fullscreen = value,
     }
     let preferences = file.saved.preferences;
-    let saved = if matches!(change, PreferenceChange::Scale(_) | PreferenceChange::Opacity(_)) {
+    let saved = if matches!(
+        change,
+        PreferenceChange::Scale(_) | PreferenceChange::Opacity(_)
+    ) {
         schedule_settings_save(&app, &mut file);
         Ok(())
     } else {
@@ -330,8 +350,118 @@ pub fn set_pet_preference(
         window
             .emit("pet-preferences", preferences)
             .map_err(|error| error.to_string())?;
+        let _ = app.emit_to("pet-remote", "pet-preferences", preferences);
     }
     saved.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn set_remote_pet_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    app.state::<Desktop>()
+        .remote_connected
+        .store(visible, Ordering::Relaxed);
+    update_remote_window_visibility(&app)
+}
+
+#[tauri::command]
+pub fn sync_remote_pet_state(desktop: State<'_, Desktop>, state: Value) {
+    *desktop.remote_snapshot.lock().unwrap() = state;
+}
+
+#[tauri::command]
+pub fn get_remote_pet_state(desktop: State<'_, Desktop>) -> Value {
+    desktop.remote_snapshot.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn emit_remote_pet_event(app: AppHandle, event: Value) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("pet-remote") {
+        window
+            .emit("pet-remote-event", event)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// 对方桌宠窗口的捏脸/摸头手势经主窗口的 WebSocket 连接转发。
+#[tauri::command]
+pub fn forward_remote_gesture(app: AppHandle, action: Value) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .emit("pet-remote-gesture", action)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn update_remote_window_visibility(app: &AppHandle) -> Result<(), String> {
+    let desktop = app.state::<Desktop>();
+    let connected = desktop.remote_connected.load(Ordering::Relaxed);
+    #[cfg(any(windows, target_os = "macos"))]
+    let visible = connected && desktop.visible.load(Ordering::Relaxed);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let visible = connected;
+    show_remote_window(app, visible)
+}
+
+fn show_remote_window(app: &AppHandle, visible: bool) -> Result<(), String> {
+    if !visible {
+        if let Some(window) = app.get_webview_window("pet-remote") {
+            window.hide().map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
+
+    let desktop = app.state::<Desktop>();
+    let preferences = desktop.file.lock().unwrap().saved.preferences;
+    let size = desktop.size(preferences.scale);
+    let main = app.get_webview_window("main").ok_or("找不到桌宠窗口")?;
+    // 窗口在 setup 阶段已创建，这里只调整位置并显示，避免运行时再建 WebView。
+    let window = app
+        .get_webview_window("pet-remote")
+        .ok_or("对方桌宠窗口尚未初始化")?;
+    resize_window(&window, size).map_err(|error| error.to_string())?;
+    window
+        .set_always_on_top(preferences.always_on_top)
+        .map_err(|error| error.to_string())?;
+
+    let saved = desktop.file.lock().unwrap().saved.remote_position;
+    let position = saved
+        .filter(|at| position_is_reachable(&window, *at, size))
+        .map(|at| PhysicalPosition::new(at.x, at.y))
+        .unwrap_or_else(|| remote_default_position(&main, size));
+    window
+        .set_position(position)
+        .map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())
+}
+
+fn remote_default_position(main: &WebviewWindow, size: LogicalSize<f64>) -> PhysicalPosition<i32> {
+    let monitor = main
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| main.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return PhysicalPosition::new(0, 0);
+    };
+    let area = monitor.work_area();
+    let remote_size = size.to_physical::<i32>(monitor.scale_factor());
+    let (Ok(position), Ok(main_size)) = (main.outer_position(), main.outer_size()) else {
+        return bottom_right(&monitor, size);
+    };
+    let gap = (12.0 * monitor.scale_factor()).round() as i32;
+    let right = position.x + main_size.width as i32 + gap;
+    let left = position.x - remote_size.width - gap;
+    if right + remote_size.width <= area.position.x + area.size.width as i32
+        && position.y >= area.position.y
+    {
+        return PhysicalPosition::new(right, position.y);
+    }
+    if left >= area.position.x {
+        return PhysicalPosition::new(left, position.y);
+    }
+    bottom_right(&monitor, size)
 }
 
 #[tauri::command]
@@ -387,7 +517,7 @@ fn set_over_fullscreen(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
     } else {
         tauri::ActivationPolicy::Regular
     })?;
-    for label in ["main", "pet-menu"] {
+    for label in ["main", "pet-remote", "pet-menu"] {
         if let Some(window) = app.get_webview_window(label) {
             crate::dock_menu::set_overlay(&window, enabled)?;
         }
@@ -436,6 +566,8 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         file: Mutex::new(file),
         base_size: LogicalSize::new(config.width, config.height),
         settings_window: Mutex::new(()),
+        remote_connected: AtomicBool::new(false),
+        remote_snapshot: Mutex::new(Value::Null),
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         visible: AtomicBool::new(true),
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -532,6 +664,24 @@ pub fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             .find(|w| w.label == "pet-menu")
             .expect("pet menu config");
         let builder = WebviewWindowBuilder::from_config(app, config)?;
+        #[cfg(windows)]
+        let builder = builder.owner(&window)?;
+        #[cfg(target_os = "macos")]
+        let builder = builder.visible_on_all_workspaces(true);
+        builder.build()?;
+    }
+    // 启动时一次性创建对方桌宠窗口（保持隐藏）。运行时创建 WebView 需要切回主线程，
+    // 若与「打开设置」同时发生会互相等待，导致整个应用未响应。
+    {
+        let config = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "pet-remote")
+            .expect("remote pet window is configured")
+            .clone();
+        let builder = WebviewWindowBuilder::from_config(app, &config)?;
         #[cfg(windows)]
         let builder = builder.owner(&window)?;
         #[cfg(target_os = "macos")]
@@ -658,6 +808,19 @@ pub fn remember_position(app: &AppHandle, at: PhysicalPosition<i32>) {
         return;
     }
     file.saved.position = Some(position);
+    schedule_settings_save(app, &mut file);
+}
+
+pub fn remember_remote_position(app: &AppHandle, at: PhysicalPosition<i32>) {
+    let Some(desktop) = app.try_state::<Desktop>() else {
+        return;
+    };
+    let mut file = desktop.file.lock().unwrap();
+    let position = Position { x: at.x, y: at.y };
+    if file.saved.remote_position == Some(position) {
+        return;
+    }
+    file.saved.remote_position = Some(position);
     schedule_settings_save(app, &mut file);
 }
 
@@ -807,9 +970,15 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
                 let _ = window.show();
                 let _ = window.emit("pet-exit", ());
             }
+            if let Some(remote) = app.get_webview_window("pet-remote") {
+                let _ = remote.emit("pet-exit", ());
+            }
             let handle = app.clone();
             async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(2850)).await;
+                if let Some(remote) = handle.get_webview_window("pet-remote") {
+                    let _ = remote.hide();
+                }
                 handle.exit(0);
             });
         }
@@ -829,6 +998,7 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
             }
             MenuAction::Hide | MenuAction::Show => {
                 set_visible(&window, &desktop, matches!(action, MenuAction::Show))?;
+                let _ = update_remote_window_visibility(app);
             }
             MenuAction::Pause | MenuAction::Resume => {
                 let paused = matches!(action, MenuAction::Pause);
@@ -859,7 +1029,9 @@ pub fn run_menu_action(app: &AppHandle, action: MenuAction) -> Result<(), String
             MenuAction::Reset => {
                 let scale = desktop.file.lock().unwrap().saved.preferences.scale;
                 reset_position(&window, desktop.size(scale))?;
+                desktop.file.lock().unwrap().saved.remote_position = None;
                 set_visible(&window, &desktop, true)?;
+                let _ = update_remote_window_visibility(app);
             }
             MenuAction::Quit => unreachable!(),
         }

@@ -12,7 +12,9 @@ use windows::{
         Foundation::{ERROR_CANCELLED, ERROR_INVALID_PARAMETER, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         System::{
-            Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+            Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            },
             Threading::{
                 GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
                 PROCESS_SYNCHRONIZE,
@@ -105,12 +107,11 @@ pub async fn restart_in_game_mode(window: WebviewWindow) -> Result<(), String> {
     }
 
     let app = window.app_handle().clone();
-    let launched = async_runtime::spawn_blocking(move || {
-        launch_elevated(window.hwnd().unwrap_or_default())
-    })
-    .await
-    .map_err(|error| format!("无法重启 YIERBUBU：{error}"))
-    .and_then(|result| result);
+    let launched =
+        async_runtime::spawn_blocking(move || launch_elevated(window.hwnd().unwrap_or_default()))
+            .await
+            .map_err(|error| format!("无法重启 YIERBUBU：{error}"))
+            .and_then(|result| result);
     if launched.is_ok() {
         app.exit(0);
     } else {

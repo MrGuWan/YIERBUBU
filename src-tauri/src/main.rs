@@ -39,6 +39,11 @@ fn main() {
             desktop::open_pet_menu,
             #[cfg(target_os = "linux")]
             linux_presentation::present_pet_frame,
+            desktop::set_remote_pet_visible,
+            desktop::sync_remote_pet_state,
+            desktop::get_remote_pet_state,
+            desktop::emit_remote_pet_event,
+            desktop::forward_remote_gesture,
             #[cfg(windows)]
             game_mode::restart_in_game_mode,
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -67,6 +72,18 @@ fn main() {
                         desktop::remember_position(window.app_handle(), *position);
                     }
                     tauri::WindowEvent::CloseRequested { .. } => window.app_handle().exit(0),
+                    _ => {}
+                }
+            }
+            if window.label() == "pet-remote" {
+                match event {
+                    tauri::WindowEvent::Moved(position) => {
+                        desktop::remember_remote_position(window.app_handle(), *position);
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                     _ => {}
                 }
             }

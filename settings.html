@@ -71,6 +71,25 @@
             </div>
             <p id="linux-input-status" role="status" hidden></p>
           </section>
+          <section aria-labelledby="remote-title">
+            <h2 id="remote-title">双人同步</h2>
+            <label class="field-row">
+              后端地址
+              <input type="text" id="remote-server" value="********" readonly aria-label="后端地址已固定并隐藏" spellcheck="false">
+            </label>
+            <label class="field-row">
+              房间码
+              <input type="text" id="remote-room" maxlength="6" placeholder="6 位字母或数字" autocomplete="off" spellcheck="false" readonly>
+            </label>
+            <div class="button-row">
+              <button type="button" id="remote-create" disabled>创建房间</button>
+              <button type="button" id="remote-join" disabled>加入房间</button>
+              <button type="button" id="remote-leave">断开</button>
+            </div>
+            <p class="remote-hint">布布只能创建房间，房间码自动生成；一二只需填入对方发来的房间码。后端地址已固定，双端会自动连接中继服务器。</p>
+            <p id="remote-role" role="status">本机角色：未连接</p>
+            <p id="remote-status" role="status"></p>
+          </section>
         </fieldset>
         <p role="status" id="settings-status" hidden></p>
       </form>

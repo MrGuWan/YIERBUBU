@@ -24,6 +24,22 @@
       "alwaysOnTop": true,
       "acceptFirstMouse": true
     }, {
+      "label": "pet-remote",
+      "url": "remote-pet.html",
+      "title": "对方桌宠",
+      "create": false,
+      "visible": false,
+      "focus": false,
+      "acceptFirstMouse": true,
+      "width": 336,
+      "height": 280,
+      "resizable": false,
+      "transparent": true,
+      "decorations": false,
+      "shadow": false,
+      "alwaysOnTop": true,
+      "skipTaskbar": true
+    }, {
       "label": "pet-menu",
       "url": "pet-menu.html",
       "title": "桌宠快捷菜单",
@@ -58,6 +74,10 @@
       "capabilities": [{
         "identifier": "desktop-pet",
         "windows": ["main"],
+        "permissions": ["core:window:allow-start-dragging", "core:event:allow-listen", "core:event:allow-unlisten"]
+      }, {
+        "identifier": "remote-pet",
+        "windows": ["pet-remote"],
         "permissions": ["core:window:allow-start-dragging", "core:event:allow-listen", "core:event:allow-unlisten"]
       }]
     }

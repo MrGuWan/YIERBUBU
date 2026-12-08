@@ -1,0 +1,16 @@
+[package]
+name = "yierbubu-back"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+futures-util = "0.3"
+rand = "0.8"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+opt-level = "s"
+strip = true

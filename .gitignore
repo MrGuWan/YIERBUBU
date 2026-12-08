@@ -1,5 +1,39 @@
+# 依赖与构建产物
 /node_modules/
 /.npm-cache/
 /dist/
 /src-tauri/target/
 /src-tauri/gen/
+/src-back/target/
+/target/
+
+# IDE / 编辑器本地状态
+/.idea/*
+!/.idea/runConfigurations/
+*.iml
+/.vscode/
+/.fleet/
+/.history/
+
+# WorkBuddy 本地数据（记忆、缓存等，不入库）
+/.workbuddy/
+
+# 环境变量（本地配置不入库，示例文件保留）
+.env
+.env.*
+!.env.example
+
+# 日志、缓存与临时文件
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+.vite/
+*.rs.bk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~

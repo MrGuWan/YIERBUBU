@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "back:dev": "cargo run --manifest-path src-back/Cargo.toml",
+    "back:check": "cargo check --manifest-path src-back/Cargo.toml",
+    "test:peer": "node scripts/yierbubu-peer.mjs",
+    "test:auto": "node scripts/yierbubu-auto-peer.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.12.6",

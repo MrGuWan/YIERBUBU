@@ -92,6 +92,63 @@ h2 {
   font-size: 12px;
 }
 
+.field-row {
+  display: grid;
+  gap: 5px;
+  padding: 8px 0;
+  color: #725347;
+  font-size: 13px;
+}
+
+.field-row input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid #cdbfb4;
+  border-radius: 8px;
+  font: inherit;
+}
+
+.field-row input[readonly] {
+  background: #f3e8e0;
+  color: #725347;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0 4px;
+}
+
+.button-row button {
+  padding: 7px 12px;
+  border: 1px solid #cdbfb4;
+  border-radius: 8px;
+  background: #fffdfa;
+  color: #583a2e;
+  cursor: pointer;
+  font: inherit;
+}
+
+.button-row button:hover {
+  background: #f6ece6;
+}
+
+.remote-hint {
+  margin: 6px 0 0;
+  color: #725347;
+  font-size: 12px;
+}
+
+#remote-role,
+#remote-status {
+  min-height: 18px;
+  margin: 4px 0 0;
+  color: #725347;
+  font-size: 12px;
+}
+
 .choices,
 .switch-row {
   display: flex;
